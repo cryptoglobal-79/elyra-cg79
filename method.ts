@@ -1,65 +1,127 @@
-/*
- * METHOD · the heart of your agent: what it does with the data.
- * This implementation:
- * 1. Calls fetchData to get all transfers for the supplied wallet.
- * 2. Calculates the net USD change of the wallet over the last 30 days, 90 days and since inception.
- * 3. Retrieves the current Fear & Greed index to compare the wallet’s performance to overall market sentiment.
- * 4. Builds a Findings object with a concise report and the raw data for debugging.
- */
-import { fetchData, type Data, type Transfer } from "./data.js";
-import { render, type Findings } from "./report.js";
+import {
+  ADDRESS,
+  fetchData,
+  rpc,
+  type Rpc,
+} from "./data.js";
 
-// Helper: format a number as USD string
-function formatUSD(v: number): string {
-  return `$${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
+import { render } from "./report.js";
 
-// Fetch Fear & Greed index (last value)
-async function fetchFearGreed(): Promise<{ value: number; timestamp: string }> {
-  const resp = await fetch("https://api.alternative.me/fng/?limit=1");
-  if (!resp.ok) {
-    throw new Error(`Fear & Greed API request failed: ${resp.status}`);
+export function parseRequest(request: string) {
+  const parts = request.trim().split(/\s+/);
+
+  const [wallet, token, n = "64"] = parts;
+
+  const lookback = Number(n);
+
+  if (
+    parts.length < 2 ||
+    parts.length > 3 ||
+    !ADDRESS.test(wallet) ||
+    !ADDRESS.test(token) ||
+    !/^\d+$/.test(n) ||
+    !Number.isInteger(lookback) ||
+    lookback < 1 ||
+    lookback > 128
+  ) {
+    throw new Error(
+      "Use: <wallet> <ERC20 contract> [1-128 block lookback]"
+    );
   }
-  const json = await resp.json();
-  const data = json.data[0];
-  return { value: Number(data.value), timestamp: new Date(Number(data.timestamp) * 1000).toISOString() };
+
+  return { wallet, token, lookback };
 }
 
-// Calculate net USD change for a set of transfers
-function calculateNetUSD(transfers: Transfer[]): number {
-  let net = 0;
-  for (const t of transfers) {
-    const usd = t.usdPrice * Number(t.amount) / Math.pow(10, t.tokenSymbol.length > 0 ? 18 : 0); // assume 18 decimals if unknown
-    net += t.direction === "in" ? usd : -usd;
+export function formatUnits(
+  value: bigint,
+  decimals: number
+): string {
+  const negative = value < 0n;
+
+  const digits = (negative ? -value : value)
+    .toString()
+    .padStart(decimals + 1, "0");
+
+  return (
+    (negative ? "-" : "") +
+    (decimals === 0
+      ? digits
+      : digits.slice(0, -decimals) +
+        "." +
+        digits.slice(-decimals))
+  );
+}
+
+export function supplyShare(
+  balance: bigint,
+  supply: bigint
+): string {
+  if (supply === 0n) {
+    return "undefined (zero supply)";
   }
-  return net;
+
+  return (
+    formatUnits(
+      balance * 100000000n / supply,
+      6
+    ) + "%"
+  );
 }
 
-export async function run(request: string): Promise<string> {
-  const data: Data = await fetchData(request);
+export async function run(
+  request: string,
+  call: Rpc = rpc
+): Promise<string> {
+  const { wallet, token, lookback } =
+    parseRequest(request);
 
-  // Split transfers by date
-  const now = Math.floor(Date.now() / 1000);
-  const transfers30d = data.transfers.filter(t => t.timestamp >= now - 30 * 24 * 60 * 60);
-  const transfers90d = data.transfers.filter(t => t.timestamp >= now - 90 * 24 * 60 * 60);
+  const d = await fetchData(
+    wallet,
+    token,
+    lookback,
+    call
+  );
 
-  const net30 = calculateNetUSD(transfers30d);
-  const net90 = calculateNetUSD(transfers90d);
-  const netAll = calculateNetUSD(data.transfers);
+  const a = d.before;
+  const b = d.after;
 
-  const fearGreed = await fetchFearGreed();
+  const fmt = (v: bigint) =>
+    formatUnits(v, b.decimals);
 
-  const findings: Findings = {
-    title: `Wallet performance for ${data.wallet}`,
+  return render({
+    title: "ERC-20 balance and supply comparison",
+
     points: [
-      `Net USD change (30 days): ${formatUSD(net30)}`,
-      `Net USD change (90 days): ${formatUSD(net90)}`,
-      `Net USD change (since inception): ${formatUSD(netAll)}`,
-      `Fear & Greed index: ${fearGreed.value} (as of ${fearGreed.timestamp})`,
-    ],
-    evidence: [],
-    data,
-  };
+      "Wallet: " + d.wallet,
+      "Token: " + d.token,
+      "Ethereum finalized blocks: " +
+        a.block + " to " + b.block,
+      "Decimals: " + b.decimals,
 
-  return render(findings);
+      "Wallet balance before: " + fmt(a.balance),
+      "Wallet balance after: " + fmt(b.balance),
+
+      "Wallet balance change: " +
+        fmt(b.balance - a.balance),
+
+      "Total supply before: " + fmt(a.supply),
+      "Total supply after: " + fmt(b.supply),
+
+      "Supply change: " +
+        fmt(b.supply - a.supply),
+
+      "Share of reported supply before: " +
+        supplyShare(a.balance, a.supply),
+
+      "Share of reported supply after: " +
+        supplyShare(b.balance, b.supply),
+    ],
+
+    evidence: [
+      "Ethereum mainnet JSON-RPC: finalized block and explicit historical block tags.",
+      "ERC-20 balanceOf, totalSupply and decimals calls; exact integer arithmetic.",
+      "Supply percentages truncated to six decimal places.",
+      "Balance changes are not PnL. No cost basis, USD price or transfer attribution.",
+    ],
+  });
 }
